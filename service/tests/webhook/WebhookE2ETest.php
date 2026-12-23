@@ -139,16 +139,17 @@ final class WebhookE2ETest extends TestCase
         $this->assertSame(['order_id' => 777], $decoded['data']);
     }
 
-    public function testSenderToleratesDeadEndpoint(): void
+    public function testSenderThrowsOnDeadEndpoint(): void
     {
-        // 尽力投递：目标不可达时 consume 不抛异常
+        // 投递失败抛异常，交给 redis-queue 按 max_attempts 重试（超限进 failed 队列）
         [$body, $sig] = $this->buildForTest(WebhookDispatcher::EVENT_ORDER_PAID, ['order_id' => 1]);
         $this->enqueue('http://127.0.0.1:9/dead', $body, $sig, WebhookDispatcher::EVENT_ORDER_PAID);
 
         $consumer = new WebhookSender();
         $msg = json_decode(\support\Redis::rPop(self::QUEUE_KEY), true);
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Webhook delivery failed');
         $consumer->consume($msg['data']);
-        $this->addToAssertionCount(1);
     }
 
     public function testRegisterRejectsPrivateAndLoopbackUrls(): void

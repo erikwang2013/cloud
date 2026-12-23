@@ -131,6 +131,34 @@ final class ProvisionTaskRecoveryTest extends TestCase
         $this->assertSame([], $recovery->enqueued);
     }
 
+    public function testDuePendingTaskIsRequeued(): void
+    {
+        $this->seedTask(4, 'pending', 1, $this->minutesAgo(5));
+
+        $recovery = $this->recovery();
+        $recovery->run();
+
+        $this->assertSame([4], $recovery->enqueued);
+    }
+
+    public function testPaidOrderWithoutProvisioningIsRecoveredIdempotently(): void
+    {
+        $old = $this->minutesAgo(10);
+        Capsule::table('orders')->insert([
+            'id' => 5, 'status' => 'paid', 'created_at' => $old, 'updated_at' => $old,
+        ]);
+
+        $recovery = $this->recovery();
+        $recovery->run();
+
+        $this->assertSame('provisioning', (string) Capsule::table('orders')->where('id', 5)->value('status'));
+        $this->assertSame(1, Capsule::table('order_timeline')->where('order_id', 5)->count());
+
+        // 重复运行幂等：不得重复写 timeline
+        $recovery->run();
+        $this->assertSame(1, Capsule::table('order_timeline')->where('order_id', 5)->count());
+    }
+
     private function recovery(): ProvisionTaskRecovery
     {
         return new class extends ProvisionTaskRecovery {

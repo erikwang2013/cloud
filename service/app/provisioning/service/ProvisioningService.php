@@ -5,6 +5,7 @@ use App\provisioning\model\ProvisionTask;
 use App\order\model\Order;
 use App\order\model\OrderItem;
 use App\order\model\OrderTimeline;
+use Illuminate\Database\Capsule\Manager as Capsule;
 
 class ProvisioningService
 {
@@ -20,39 +21,68 @@ class ProvisioningService
         return $this->factory;
     }
 
-    public function handleOrderPaid(Order $order): void
+    /**
+     * paid -> provisioning 状态转移 + 建交付任务：事务原子提交，重复调用幂等。
+     * @return bool 本次调用是否完成了状态转移
+     */
+    public function handleOrderPaid(Order $order): bool
     {
-        $order->update(['status' => 'provisioning']);
-        OrderTimeline::create([
-            'order_id' => $order->id,
-            'status'   => 'provisioning',
-            'operator' => 'system',
-            'remark'   => 'Provisioning started',
-        ]);
+        $started = Capsule::transaction(function () use ($order) {
+            $locked = Order::where('id', $order->id)->lockForUpdate()->first();
+            if (!$locked || $locked->status !== 'paid') {
+                return false;
+            }
 
-        foreach ($order->items as $item) {
-            ProvisionTask::create([
-                'order_id'      => $order->id,
-                'order_item_id' => $item->id,
-                'resource_id'   => null,
-                'product_type'  => $this->getProductType($item),
-                'provider'      => $this->resolveProvider($item),
-                'region_id'     => $item->region_id,
-                'action'        => 'create',
-                'status'        => 'pending',
-                'params'        => json_encode([
-                    'specs'       => $item->sku->specs ?? [],
-                    'quantity'    => $item->quantity,
-                    'cycle'       => $item->cycle,
-                    'resource_snapshot' => $item->resource_snapshot,
-                ]),
-                'retry_count'   => 0,
-                'next_retry_at' => date('Y-m-d H:i:s'),
+            $locked->update(['status' => 'provisioning']);
+            OrderTimeline::create([
+                'order_id' => $locked->id,
+                'status'   => 'provisioning',
+                'operator' => 'system',
+                'remark'   => 'Provisioning started',
             ]);
+
+            foreach ($locked->items as $item) {
+                $exists = ProvisionTask::where('order_id', $locked->id)
+                    ->where('order_item_id', $item->id)
+                    ->where('action', 'create')
+                    ->exists();
+                if ($exists) {
+                    continue;
+                }
+                ProvisionTask::create([
+                    'order_id'      => $locked->id,
+                    'order_item_id' => $item->id,
+                    'resource_id'   => null,
+                    'product_type'  => $this->getProductType($item),
+                    'provider'      => $this->resolveProvider($item),
+                    'region_id'     => $item->region_id,
+                    'action'        => 'create',
+                    'status'        => 'pending',
+                    'params'        => json_encode([
+                        'specs'       => $item->sku->specs ?? [],
+                        'quantity'    => $item->quantity,
+                        'cycle'       => $item->cycle,
+                        'resource_snapshot' => $item->resource_snapshot,
+                    ]),
+                    'retry_count'   => 0,
+                    'next_retry_at' => date('Y-m-d H:i:s'),
+                ]);
+            }
+
+            return true;
+        });
+
+        if ($started) {
+            try {
+                // Enqueue provisioning job so the queue consumer picks up the pending tasks
+                \Webman\RedisQueue\Client::send('provisioning', ['order_id' => $order->id]);
+            } catch (\Throwable $e) {
+                // 入队失败由 ProvisionTaskRecovery 补投到期 pending 任务
+                \support\Log::warning("Provision enqueue failed: order={$order->id}: {$e->getMessage()}");
+            }
         }
 
-        // Enqueue provisioning job so the queue consumer picks up the pending tasks
-        \Webman\RedisQueue\Client::send('provisioning', ['order_id' => $order->id]);
+        return $started;
     }
 
     private function getProductType(OrderItem $item): string

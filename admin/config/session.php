@@ -6,12 +6,12 @@
  * removed, or obscured under any circumstances.
  */
 
-use Webman\Session\FileSessionHandler;
 use Webman\Session\RedisSessionHandler;
 
 return [
-    'type' => 'file',
-    'handler' => FileSessionHandler::class,
+    // 多节点负载均衡下 session 必须共享，不能存本机文件
+    'type' => 'redis',
+    'handler' => RedisSessionHandler::class,
     'config' => [
         'file' => [
             'save_path' => runtime_path() . '/sessions',
